@@ -8,17 +8,18 @@
 //                Pulse Out 1    = Euclidean triggers (hits)
 //                Pulse Out 2    = complement (fires on the rests)
 //              No cable in Pulse In 1 -> internal clock, 120 BPM.
-//  CV In 1 is added to the MAIN knob (pan / crossfade / rotation).
+//  CV In 1 is added to the MAIN knob (pan / crossfade).
+//  CV Out 1 / CV Out 2 : two independent random sample & hold voltages, 0..3 V,
+//              a new value for each on every clock step (internal or external clock).
 //
 //  SWITCH UP    : Panner.  Audio In 1 only (or only In 2) -> mono equal-power pan.
 //                          Both cables -> stereo balance (In1->Out1, In2->Out2).
 //                 Main knob: full CCW = Out 1 only, full CW = Out 2 only.
 //  SWITCH MIDDLE: Equal-power crossfade In1 <-> In2 (Main knob) on Out 1;
 //                 Out 2 carries the opposite (mirrored) crossfade.
-//  SWITCH DOWN  : Main knob ROTATES the Euclidean pattern (0..length-1 steps).
-//                 Audio behaves as in MIDDLE, using the last crossfade position set in
-//                 Up/Middle (the Main knob is busy rotating the pattern here).
-//                 The rotation is remembered when you leave this position.
+//  SWITCH DOWN  : Audio and Main knob / CV 1 behave exactly as in MIDDLE.
+//                 Each time the switch is pushed DOWN, the Euclidean pattern
+//                 shifts forward by one step (wraps at the pattern length).
 //
 //  DSP rules: ProcessSample() uses ONLY 32-bit integer maths (no float/double,
 //  no division, no heap). The sine table is built once in the constructor.
@@ -40,10 +41,11 @@ class StereoTool : public ComputerCard
     int16_t  sinLut[65];            // quarter sine, Q15, 64 segments
 
     // control-rate values (smoothed knobs held <<4 for precision)
-    int32_t  smX = 0, smY = 0, smRot = 0;
+    int32_t  smX = 0, smY = 0;
     int32_t  panTarget = 2048;
     int32_t  smPan = 2048 << 4;     // per-sample smoothed pan
-    Switch   sw = Switch::Middle;
+    Switch   sw = Switch::Middle, prevSw = Switch::Middle;
+    int32_t  rotStep = 0, downLock = 0;   // pattern shift counter / debounce lockout
     bool     extClock = false, in1Conn = false, in2Conn = false;
     uint32_t ctlCnt = 0;
 
@@ -54,6 +56,11 @@ class StereoTool : public ComputerCard
     bool     resetPending = true;
     int32_t  intCnt = 0;
     int32_t  trigA = 0, trigB = 0, ledA = 0, ledB = 0;
+
+    // random sample & hold (CV outs: 341.33 counts per volt -> 3 V = 1024 counts)
+    static constexpr int32_t SH_MAX = 1024;
+    uint32_t rng = 2463534242u;
+    int32_t  sh1 = 0, sh2 = 0;
 
     // meters
     int32_t  pkIn1 = 0, pkIn2 = 0, pkOut1 = 0, pkOut2 = 0;
@@ -89,6 +96,15 @@ class StereoTool : public ComputerCard
         pattern = p;
     }
 
+    // xorshift32 random generator (integer only)
+    inline uint32_t Rand()
+    {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    }
+
     // ---- 1.5 kHz control update -------------------------------------------
     void UpdateControl()
     {
@@ -96,6 +112,15 @@ class StereoTool : public ComputerCard
         in1Conn  = Connected(Input::Audio1);
         in2Conn  = Connected(Input::Audio2);
         sw       = SwitchVal();
+
+        // Each time the switch is pushed DOWN, shift the pattern forward one step
+        if (downLock > 0) downLock--;
+        if (sw == Switch::Down && prevSw != Switch::Down && downLock == 0)
+        {
+            if (++rotStep >= len) rotStep = 0;
+            downLock = 30;                      // ~20 ms lockout against contact bounce
+        }
+        prevSw = sw;
 
         int32_t cv1 = Connected(Input::CV1) ? CVIn1() : 0;
         int32_t cv2 = Connected(Input::CV2) ? CVIn2() : 0;
@@ -106,15 +131,15 @@ class StereoTool : public ComputerCard
         smX += ((kx << 4) - smX) >> 4;
         smY += ((ky << 4) - smY) >> 4;
 
-        if (sw == Switch::Down) smRot += ((km << 4) - smRot) >> 4;   // rotate mode
-        else                    panTarget = km;                      // pan / crossfade
+        panTarget = km;                                  // pan / crossfade (all positions)
 
         int32_t x = Clamp12(smX >> 4);
         int32_t y = Clamp12((smY >> 4) + cv2);
 
         int32_t nLen  = 1 + ((x * 16) >> 12);          // 1..16
         int32_t nHits = 1 + ((y * nLen) >> 12);        // 1..nLen
-        int32_t nRot  = ((smRot >> 4) * nLen) >> 12;   // 0..nLen-1
+        int32_t nRot  = rotStep;                       // 0..nLen-1
+        while (nRot >= nLen) nRot -= nLen;
 
         if (nLen != len || nHits != hits)
         {
@@ -157,9 +182,16 @@ public:
 
             int32_t idx = pos + rot;
             if (idx >= len) idx -= len;
+            // new random S&H values on every clock step
+            rng ^= sampleCnt; if (rng == 0) rng = 1;   // mix in timing for extra entropy
+            sh1 = (int32_t)(((Rand() >> 20) * (SH_MAX + 1)) >> 12);   // 0..1024
+            sh2 = (int32_t)(((Rand() >> 20) * (SH_MAX + 1)) >> 12);
+
             if ((pattern >> idx) & 1u) { trigA = TRIG_LEN; ledA = LED_HOLD; }
             else                       { trigB = TRIG_LEN; ledB = LED_HOLD; }
         }
+        CVOut1((int16_t)sh1);
+        CVOut2((int16_t)sh2);
         PulseOut1(trigA > 0);
         PulseOut2(trigB > 0);
         if (trigA > 0) trigA--;
